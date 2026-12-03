@@ -26,6 +26,24 @@ git push origin v1.1.2
 git ls-remote --tags origin
 ```
 
+Для будущих пересборок
+
+```
+# 1. Внести правки в код
+# 2. Закоммитить
+git add -A
+git commit -m "fix: описание исправления"
+git push origin master
+
+# 3. Удалить старый Release вручную на GitHub (веб-интерфейс)
+
+# 4. Пересоздать тег
+git tag -d v1.1.2
+git push origin :refs/tags/v1.1.2
+git tag -a v1.1.2 -m "Telegram OpenWrt 1.1.2"
+git push origin v1.1.2
+```
+
 # Telegram Scripts for OpenWrt
 
 This is a set of scripts with a plugins API written in bash, you can use it to manage and get informations on OpenWRT Routers.
