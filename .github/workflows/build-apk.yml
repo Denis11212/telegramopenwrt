@@ -1,20 +1,28 @@
-name: Build telegram-openwrt (apk)
+name: Build telegram-openwrt
+
+run-name: "Build telegram-openwrt (OpenWrt ${{ inputs.openwrt_version || 'both' }})"
 
 on:
   push:
-    branches:
-      - master
-    tags:
-      - '*'
+    branches: [ master ]
+    tags: [ '*' ]
   workflow_dispatch:
     inputs:
       openwrt_version:
-        description: 'Versao de release do OpenWrt (ex: 25.12.0) ou "snapshot"'
+        description: 'both = ipk(24.10.8) + apk(25.12.6); или одна версия: 23.05.6, 24.10.8, 25.12.6, snapshot'
         required: true
-        default: '25.12.0'
-
-permissions:
-  contents: write
+        default: 'both'
+        type: string
+      build_luci:
+        description: 'Собирать luci-app-telegramopenwrt + переводы'
+        required: false
+        default: true
+        type: boolean
+      skip_release:
+        description: 'Не публиковать релиз, даже если запуск с тега'
+        required: false
+        default: false
+        type: boolean
 
 env:
   PACKAGE_NAME: telegram-openwrt
@@ -23,9 +31,48 @@ env:
   SDK_SUBTARGET: '64'
 
 jobs:
-  build_apk:
-    name: Build packages (${{ inputs.openwrt_version || '25.12.0' }})
+  setup:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      build_luci: ${{ steps.gen.outputs.build_luci }}
+    steps:
+      - name: Generate matrix
+        id: gen
+        env:
+          OWRT_INPUT: ${{ inputs.openwrt_version || 'both' }}
+          IN_LUCI: ${{ inputs.build_luci }}
+        run: |
+          set -eu
+          case "$OWRT_INPUT" in
+            both) VERSIONS="24.10.8 25.12.6" ;;
+            *)    VERSIONS="$OWRT_INPUT" ;;
+          esac
+          for v in $VERSIONS; do
+            case "$v" in
+              *[!0-9a-z.-]*) echo "::error::Подозрительная версия OpenWrt: $v"; exit 1 ;;
+            esac
+          done
+          JSON='{"include":['
+          first=1
+          for v in $VERSIONS; do
+            [ "$first" -eq 1 ] || JSON="$JSON,"
+            first=0
+            JSON="$JSON{\"owrt\":\"$v\"}"
+          done
+          JSON="$JSON]}"
+          echo "matrix=$JSON" >> "$GITHUB_OUTPUT"
+          echo "build_luci=${IN_LUCI:-true}" >> "$GITHUB_OUTPUT"
+          echo "Матрица: $JSON"
+
+  build:
+    needs: setup
+    runs-on: ubuntu-latest
+    env:
+      BUILD_LUCI: ${{ needs.setup.outputs.build_luci }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
@@ -36,121 +83,153 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential flex bison gawk gettext \
-            libncurses5-dev libssl-dev python3 rsync \
-            unzip zlib1g-dev zstd file wget ca-certificates
+            libncurses-dev libssl-dev python3 python3-setuptools rsync \
+            unzip zlib1g-dev zstd file wget curl ca-certificates
 
       - name: Download OpenWrt SDK
         run: |
-          VERSION="${{ inputs.openwrt_version || '25.12.0' }}"
-          if [ "${VERSION}" = "snapshot" ]; then
+          set -eu
+          VER="${{ matrix.owrt }}"
+          if [ "$VER" = "snapshot" ]; then
             BASE_URL="https://downloads.openwrt.org/snapshots/targets/${SDK_BOARD}/${SDK_SUBTARGET}"
           else
-            BASE_URL="https://downloads.openwrt.org/releases/${VERSION}/targets/${SDK_BOARD}/${SDK_SUBTARGET}"
+            BASE_URL="https://downloads.openwrt.org/releases/${VER}/targets/${SDK_BOARD}/${SDK_SUBTARGET}"
           fi
-          echo "Procurando SDK em ${BASE_URL} ..."
-          SUMS_FILE="$(mktemp)"
-          curl -fsSL -o "${SUMS_FILE}" "${BASE_URL}/sha256sums"
-          SDK_FILE="$(grep -o 'openwrt-sdk-[^ *]*\.tar\.zst' "${SUMS_FILE}" | head -n1)"
+          echo "Ищем SDK в ${BASE_URL} ..."
+          curl -fsSL "${BASE_URL}/sha256sums" -o sha256sums
+          # Поддержка обоих форматов: .tar.zst (новые) и .tar.xz (старые)
+          SDK_FILE="$(grep -oE 'openwrt-sdk-[^[:space:]]+Linux-x86_64\.tar\.(zst|xz)' sha256sums | head -n1)"
           if [ -z "${SDK_FILE}" ]; then
-            echo "::error::Nao encontrei um SDK tarball em ${BASE_URL}"
+            echo "::error::SDK не найден в ${BASE_URL} — проверьте версию"
             exit 1
           fi
-          echo "Baixando ${SDK_FILE} ..."
-          curl -fsSL -o "${SDK_FILE}" "${BASE_URL}/${SDK_FILE}"
-          echo "Verificando checksum..."
-          grep "${SDK_FILE}" "${SUMS_FILE}" | sha256sum -c -
-          mkdir -p openwrt_sdk
-          tar --use-compress-program=unzstd -xf "${SDK_FILE}" -C openwrt_sdk --strip-components=1
+          echo "Выбран SDK: ${SDK_FILE}"
+          curl -fL --retry 3 -O "${BASE_URL}/${SDK_FILE}"
+          grep -F "${SDK_FILE}" sha256sums | sha256sum -c -
+          tar -xf "${SDK_FILE}"
+          echo "SDK_DIR=${SDK_FILE%.tar.*}" >> "$GITHUB_ENV"
 
-      - name: Update feeds
-        working-directory: openwrt_sdk
-        run: ./scripts/feeds update -a
-
-      # КРИТИЧНО: Устанавливаем ТОЛЬКО luci feed, не все пакеты
-      # Это избегает recursive dependency errors в nginx, curl, gensio
-      - name: Install luci feed only
-        working-directory: openwrt_sdk
+      - name: Update and install feeds
         run: |
-          echo "=== Installing luci feed packages ==="
-          ./scripts/feeds install -a -p luci
+          set -eu
+          cd "${SDK_DIR}"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
 
-      - name: Drop main package into SDK
+      - name: Drop packages into SDK
         run: |
-          mkdir -p openwrt_sdk/package/${PACKAGE_NAME}
-          cp -R "${GITHUB_WORKSPACE}"/{Makefile,etc,sbin,usr} openwrt_sdk/package/${PACKAGE_NAME}/
-          echo "=== Main package contents ==="
-          ls -lA openwrt_sdk/package/${PACKAGE_NAME}
-
-      # КРИТИЧНО: Копируем LuCI пакет в feeds/luci/applications/
-      # Путь ../../luci.mk в Makefile должен указывать на feeds/luci/luci.mk
-      - name: Copy LuCI package to feeds directory
-        run: |
-          mkdir -p openwrt_sdk/feeds/luci/applications/${LUCI_PACKAGE_NAME}
-          cp -R "${GITHUB_WORKSPACE}/luci-app-telegramopenwrt/"* \
-                openwrt_sdk/feeds/luci/applications/${LUCI_PACKAGE_NAME}/
-          echo "=== LuCI package contents ==="
-          ls -lA openwrt_sdk/feeds/luci/applications/${LUCI_PACKAGE_NAME}
-          echo "=== Makefile ==="
-          cat openwrt_sdk/feeds/luci/applications/${LUCI_PACKAGE_NAME}/Makefile
-          echo "=== Checking luci.mk ==="
-          ls -la openwrt_sdk/feeds/luci/luci.mk || echo "WARNING: luci.mk not found!"
-
-      # КРИТИЧНО: Регистрируем пакет через feeds install
-      # Это создаёт symlink package/feeds/luci/luci-app-telegramopenwrt -> feeds/luci/applications/luci-app-telegramopenwrt
-      - name: Register LuCI package in feeds
-        working-directory: openwrt_sdk
-        run: |
-          echo "=== Updating feeds index ==="
-          ./scripts/feeds update -i luci
-          echo "=== Installing LuCI package ==="
-          ./scripts/feeds install ${LUCI_PACKAGE_NAME}
-          echo "=== Checking symlink ==="
-          ls -la package/feeds/luci/ | grep telegram || echo "ERROR: symlink not found!"
-          echo "=== Verifying Makefile accessibility ==="
-          ls -la package/feeds/luci/${LUCI_PACKAGE_NAME}/Makefile || echo "ERROR: Makefile not accessible!"
+          set -eu
+          cd "${SDK_DIR}"
+          mkdir -p "package/${PACKAGE_NAME}"
+          cp -R "${GITHUB_WORKSPACE}"/Makefile \
+                "${GITHUB_WORKSPACE}"/etc \
+                "${GITHUB_WORKSPACE}"/sbin \
+                "${GITHUB_WORKSPACE}"/usr \
+                "package/${PACKAGE_NAME}/"
+          if [ "$BUILD_LUCI" = "true" ]; then
+            cp -R "${GITHUB_WORKSPACE}/luci-app-telegramopenwrt" package/
+            echo "=== LuCI Makefile ==="
+            cat "package/${LUCI_PACKAGE_NAME}/Makefile"
+            echo "=== luci.mk present? ==="
+            ls -la feeds/luci/luci.mk
+          fi
 
       - name: Generate .config
-        working-directory: openwrt_sdk
         run: |
-          CONFIG_PKG_NAME="CONFIG_PACKAGE_${PACKAGE_NAME}"
-          CONFIG_LUCI_NAME="CONFIG_PACKAGE_${LUCI_PACKAGE_NAME}"
-          echo "${CONFIG_PKG_NAME}=m" > .config
-          echo "${CONFIG_LUCI_NAME}=m" >> .config
-          echo "=== Running make defconfig ==="
+          set -eu
+          cd "${SDK_DIR}"
+          echo "CONFIG_PACKAGE_${PACKAGE_NAME}=m" > .config
+          if [ "$BUILD_LUCI" = "true" ]; then
+            echo "CONFIG_PACKAGE_${LUCI_PACKAGE_NAME}=m" >> .config
+            echo "CONFIG_PACKAGE_luci-i18n-telegramopenwrt-ru=m" >> .config
+          fi
           make defconfig
-          echo "=== Package selection in .config ==="
-          grep -E "${CONFIG_PKG_NAME}|${CONFIG_LUCI_NAME}" .config
+          echo "=== Итоговая выборка пакетов ==="
+          grep -E "CONFIG_PACKAGE_(${PACKAGE_NAME}|${LUCI_PACKAGE_NAME}|luci-i18n-telegramopenwrt)" .config || true
 
-      - name: Compile main package
-        working-directory: openwrt_sdk
-        run: make package/${PACKAGE_NAME}/compile V=s -j"$(nproc)"
-
-      - name: Compile LuCI package
-        working-directory: openwrt_sdk
-        run: make package/feeds/luci/${LUCI_PACKAGE_NAME}/compile V=s -j"$(nproc)"
-
-      - name: Locate generated .apk files
-        working-directory: openwrt_sdk
+      - name: Compile packages
         run: |
-          echo "=== Generated .apk files ==="
-          find bin/packages -name "*.apk" -print
-          find bin/packages -name "${PACKAGE_NAME}*.apk" -print -quit | grep -q . \
-            || { echo "::error::No .apk generated for ${PACKAGE_NAME}"; exit 1; }
-          find bin/packages -name "${LUCI_PACKAGE_NAME}*.apk" -print -quit | grep -q . \
-            || { echo "::error::No .apk generated for ${LUCI_PACKAGE_NAME}"; exit 1; }
+          set -eu
+          cd "${SDK_DIR}"
+          make -j"$(nproc)" "package/${PACKAGE_NAME}/compile" V=s
+          if [ "$BUILD_LUCI" = "true" ]; then
+            make -j"$(nproc)" "package/${LUCI_PACKAGE_NAME}/compile" V=s
+            make -j"$(nproc)" "package/luci-i18n-telegramopenwrt-ru/compile" V=s || true
+          fi
 
-      - name: Upload .apk artifacts
+      - name: Collect artifacts
+        run: |
+          set -eu
+          cd "${SDK_DIR}"
+          echo "=== Все собранные пакеты ==="
+          find bin/packages -type f \( -name '*.ipk' -o -name '*.apk' \) -print
+          mkdir -p ../pkg-out
+          find bin/packages -type f \( -name '*.ipk' -o -name '*.apk' \) \
+            \( -name "${PACKAGE_NAME}[_-]*" \
+               -o -name "${LUCI_PACKAGE_NAME}[_-]*" \
+               -o -name 'luci-i18n-telegramopenwrt-*' \) \
+            -exec cp -v {} ../pkg-out/ \;
+          # Помечаем версией OpenWrt, чтобы ipk и apk не конфликтовали имён
+          (
+            cd ../pkg-out
+            for f in *; do
+              [ -e "$f" ] || continue
+              mv -v "$f" "${f%.*}-owrt${{ matrix.owrt }}.${f##*.}"
+            done
+          )
+          ls -lh ../pkg-out
+          # Проверка: основной пакет обязан быть
+          ls ../pkg-out/${PACKAGE_NAME}-* >/dev/null 2>&1 \
+            || { echo "::error::Пакет ${PACKAGE_NAME} не собран"; exit 1; }
+          if [ "$BUILD_LUCI" = "true" ]; then
+            ls ../pkg-out/${LUCI_PACKAGE_NAME}-* >/dev/null 2>&1 \
+              || { echo "::error::Пакет ${LUCI_PACKAGE_NAME} не собран"; exit 1; }
+          fi
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: telegram-openwrt-apk-${{ inputs.openwrt_version || '25.12.0' }}
-          path: openwrt_sdk/bin/packages/*/*/*.apk
+          name: telegram-openwrt-owrt${{ matrix.owrt }}
+          path: pkg-out/*
           if-no-files-found: error
 
-      - name: Publish Release with .apk files
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/') && !inputs.skip_release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          name: telegram-openwrt ${{ github.ref_name }}
-          files: openwrt_sdk/bin/packages/*/*/*.apk
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Prepare release files
+        run: |
+          mkdir -p release
+          find artifacts \( -name '*.ipk' -o -name '*.apk' \) | sort -u | while read -r f; do
+            cp -v "$f" release/
+          done
+          echo "=== Release files ==="
+          ls -lh release/
+          echo "ipk: $(find release -name '*.ipk' | wc -l)  apk: $(find release -name '*.apk' | wc -l)"
+
+      - name: Create or Update Release
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Релиз существует — догружаем пакеты..."
+            gh release upload "$TAG_NAME" release/* --clobber
+          else
+            echo "Создаём новый релиз..."
+            gh release create "$TAG_NAME" --title "telegram-openwrt $TAG_NAME" --generate-notes release/*
+          fi
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
