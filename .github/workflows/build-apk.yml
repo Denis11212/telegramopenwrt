@@ -169,7 +169,6 @@ jobs:
                -o -name "${LUCI_PACKAGE_NAME}[_-]*" \
                -o -name 'luci-i18n-telegramopenwrt-*' \) \
             -exec cp -v {} ../pkg-out/ \;
-          # Помечаем версией OpenWrt, чтобы ipk и apk не конфликтовали имён
           (
             cd ../pkg-out
             for f in *; do
@@ -178,11 +177,10 @@ jobs:
             done
           )
           ls -lh ../pkg-out
-          # Проверка: основной пакет обязан быть
-          ls ../pkg-out/${PACKAGE_NAME}-* >/dev/null 2>&1 \
+          ls ../pkg-out/${PACKAGE_NAME}[_-]* >/dev/null 2>&1 \
             || { echo "::error::Пакет ${PACKAGE_NAME} не собран"; exit 1; }
           if [ "$BUILD_LUCI" = "true" ]; then
-            ls ../pkg-out/${LUCI_PACKAGE_NAME}-* >/dev/null 2>&1 \
+            ls ../pkg-out/${LUCI_PACKAGE_NAME}[_-]* >/dev/null 2>&1 \
               || { echo "::error::Пакет ${LUCI_PACKAGE_NAME} не собран"; exit 1; }
           fi
 
