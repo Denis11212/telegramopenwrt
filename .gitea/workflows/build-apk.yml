@@ -109,6 +109,7 @@ jobs:
         run: |
           set -eu
           cd "${SDK_DIR}"
+          echo "=== Все собранные пакеты ==="
           find bin/packages -type f \( -name '*.ipk' -o -name '*.apk' \) -print
           mkdir -p ../pkg-out
           find bin/packages -type f \( -name '*.ipk' -o -name '*.apk' \) \
@@ -124,8 +125,12 @@ jobs:
             done
           )
           ls -lh ../pkg-out
-          ls ../pkg-out/${PACKAGE_NAME}-* >/dev/null 2>&1 \
+          ls ../pkg-out/${PACKAGE_NAME}[_-]* >/dev/null 2>&1 \
             || { echo "::error::Пакет ${PACKAGE_NAME} не собран"; exit 1; }
+          if [ "$BUILD_LUCI" = "true" ]; then
+            ls ../pkg-out/${LUCI_PACKAGE_NAME}[_-]* >/dev/null 2>&1 \
+              || { echo "::error::Пакет ${LUCI_PACKAGE_NAME} не собран"; exit 1; }
+          fi
 
       - name: Upload artifacts
         # v4 отказывается работать на Gitea (GHESNotSupportedError) → v3
